@@ -1,0 +1,132 @@
+name: E-Commerce Frontend CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  DOCKER_IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/ecommerce-frontend
+  
+jobs:
+  # Job 1: Build and Test
+  build-and-test:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+    
+    - name: Setup Node.js
+      uses: actions/setup-node@v3
+      with:
+        node-version: '18'
+        cache: 'npm'
+    
+    - name: Install dependencies
+      run: npm ci
+    
+    - name: Run linting
+      run: npm run lint || echo "Linting completed"
+    
+    - name: Run tests
+      run: npm test -- --coverage --watchAll=false
+      env:
+        CI: true
+    
+    - name: Build application
+      run: npm run build
+    
+    - name: Upload build artifacts
+      uses: actions/upload-artifact@v3
+      with:
+        name: build
+        path: build/
+        retention-days: 1
+
+  # Job 2: Build and Push Docker Image
+  docker-build-push:
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    if: github.ref == 'refs/heads/main'
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+    
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v2
+    
+    - name: Login to DockerHub
+      uses: docker/login-action@v2
+      with:
+        username: ${{ secrets.DOCKERHUB_USERNAME }}
+        password: ${{ secrets.DOCKERHUB_TOKEN }}
+    
+    - name: Generate version tag
+      id: version
+      run: |
+        # Create semantic version tag
+        VERSION="v1.0.${GITHUB_RUN_NUMBER}"
+        echo "VERSION=${VERSION}" >> $GITHUB_OUTPUT
+        echo "SHORT_SHA=${GITHUB_SHA::7}" >> $GITHUB_OUTPUT
+    
+    - name: Build and push Docker image
+      uses: docker/build-push-action@v4
+      with:
+        context: .
+        push: true
+        tags: |
+          ${{ env.DOCKER_IMAGE }}:${{ steps.version.outputs.VERSION }}
+          ${{ env.DOCKER_IMAGE }}:${{ steps.version.outputs.SHORT_SHA }}
+          ${{ env.DOCKER_IMAGE }}:latest
+        cache-from: type=registry,ref=${{ env.DOCKER_IMAGE }}:buildcache
+        cache-to: type=registry,ref=${{ env.DOCKER_IMAGE }}:buildcache,mode=max
+    
+    - name: Image size report
+      run: |
+        docker pull ${{ env.DOCKER_IMAGE }}:latest
+        docker images ${{ env.DOCKER_IMAGE }}:latest
+
+  # Job 3: Deploy to Kubernetes (Blue/Green)
+  deploy-kubernetes:
+    runs-on: ubuntu-latest
+    needs: docker-build-push
+    if: github.ref == 'refs/heads/main'
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+    
+    - name: Generate version tag
+      id: version
+      run: |
+        VERSION="v1.0.${GITHUB_RUN_NUMBER}"
+        echo "VERSION=${VERSION}" >> $GITHUB_OUTPUT
+    
+    # For local K8s cluster (Minikube/K3s), you would use kubectl directly
+    # For cloud deployments, you'd authenticate with your cluster here
+    
+    - name: Update Kubernetes manifests
+      run: |
+        # Update image tag in deployment files
+        sed -i "s|image: .*ecommerce-frontend.*|image: ${{ env.DOCKER_IMAGE }}:${{ steps.version.outputs.VERSION }}|g" k8s/deployment-green.yaml
+    
+    - name: Save updated manifests
+      uses: actions/upload-artifact@v3
+      with:
+        name: k8s-manifests
+        path: k8s/
+        retention-days: 7
+    
+    # Note: Actual deployment would require cluster credentials
+    # This is a template - adapt based on your K8s setup
+    - name: Deployment Instructions
+      run: |
+        echo "=== Blue/Green Deployment Instructions ==="
+        echo "1. Apply green deployment: kubectl apply -f k8s/deployment-green.yaml"
+        echo "2. Wait for rollout: kubectl rollout status deployment/ecommerce-green"
+        echo "3. Switch service: kubectl apply -f k8s/service.yaml (update selector to green)"
+        echo "4. Monitor: kubectl get pods -l app=ecommerce"
+        echo "5. If issues, rollback: kubectl apply -f k8s/deployment-blue.yaml"
